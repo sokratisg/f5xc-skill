@@ -1,5 +1,6 @@
 ---
 name: f5xc
+license: LicenseRef-MITNC-1.0
 description: Manage F5 Distributed Cloud (F5 XC, Volterra) DNS and WAAP. Use for tenant-scoped DNS records, HTTP load balancers, origins, TLS, WAF policy, bot and API defenses, or diagnosing blocked requests with F5 logs and events.
 ---
 

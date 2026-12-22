@@ -30,4 +30,6 @@ Tests use synthetic data and mocked network and credential stores. See the [F5 D
 
 ## License
 
-[MIT](LICENSE)
+[MIT + NO CLAUDE 1.0](LICENSE) is a source-available license. It excludes Anthropic, its affiliates and parties acting on their behalf. Independent users can still use the skill with Claude Code for their own purposes under section 2(c). This grants Anthropic no rights to retain the skill or use it for training or evaluation.
+
+Earlier versions through [4e1a55c](https://github.com/sokratisg/f5xc-skill/blob/4e1a55cfa796fcfe2688662d0b6f893a92d0cd64/LICENSE) remain under MIT.
