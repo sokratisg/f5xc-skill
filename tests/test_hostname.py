@@ -311,3 +311,23 @@ class AddHostname(unittest.TestCase):
             self.assertIn("Declared additions reproduced from current configuration: True", self.output.getvalue())
             audit.assert_called_once()
             self.assertFalse(self.writes)
+
+    def test_exact_empty_option_drift_explains_but_never_passes_verification(self):
+        digest = self.invoke()
+        self.invoke("--direct", "--approve", digest)
+        self.writes.clear()
+        spec = self.forms[self.lb]["spec"]
+        spec["more_option"].update(enable_http10={}, no_request_limit_per_connection={})
+        spec["routes"][0]["route_state_enabled"] = {}
+        flags = ("--verify", digest, "--added-matches", "1")
+        with self.assertRaisesRegex(ValueError, "Readback does not match"):
+            self.invoke(*flags)
+        for option in ("spec.more_option.enable_http10", "spec.more_option.no_request_limit_per_connection",
+                       "spec.routes[0].route_state_enabled"):
+            self.assertIn(option, self.output.getvalue())
+        for change in ({"unrelated": {}}, {"enable_http10": {"unexpected": True}}):
+            self.output = io.StringIO()
+            with patch.dict(spec["more_option"], change), self.assertRaises(ValueError):
+                self.invoke(*flags)
+            self.assertNotIn("unapproved server-recorded options", self.output.getvalue())
+        self.assertFalse(self.writes)

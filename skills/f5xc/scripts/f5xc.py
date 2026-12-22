@@ -265,6 +265,20 @@ def route_consumers(request, route):
     return sorted(refs, key=pretty)
 
 
+def _only_empty_option_drift(plan, lb, digest):
+    candidate = deepcopy(plan)
+    for state in candidate[4:6]:  # Before and after replacement forms.
+        spec = state[lb]["spec"]
+        options = spec.get("more_option")
+        if not isinstance(options, dict) or len(spec.get("routes", [])) != 1:
+            return False
+        if (options.pop("enable_http10", None) != {} or
+                options.pop("no_request_limit_per_connection", None) != {} or
+                spec["routes"][0].pop("route_state_enabled", None) != {}):
+            return False
+    return secrets.compare_digest(digest, plan_digest(candidate))
+
+
 def add_hostname(request, args, target):
     source, hostname, ns = args.source, args.hostname, args.namespace
     fqdn(source)
@@ -312,6 +326,10 @@ def add_hostname(request, args, target):
         reproduced = pretty(current) == pretty(after)
         if not reproduced or not secrets.compare_digest(args.verify, plan_digest(plan)):
             print("Declared additions reproduced from current configuration:", reproduced, file=sys.stderr)
+            if reproduced and routes and _only_empty_option_drift(plan, lb, args.verify):
+                print("Only unapproved server-recorded options differ: spec.more_option.enable_http10, "
+                      "spec.more_option.no_request_limit_per_connection, spec.routes[0].route_state_enabled "
+                      "(all empty objects).", file=sys.stderr)
             if args.audit_at:
                 print("Readback mismatch. Checking the load balancer update only.", file=sys.stderr)
                 summary = monitor.hostname_audit(request, ns, args.name, hostname, args.audit_at, domains)
