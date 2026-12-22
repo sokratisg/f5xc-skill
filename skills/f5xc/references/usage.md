@@ -48,3 +48,16 @@ f5xc_demo update system rrset www --zone example.org --group default --rtype A -
 Changing multiple A values requires the full desired list. Removing existing values requires --replace-values. Check the record name inside the record matches the command. Delete takes no file. All three actions require --impact and preview by default. Only after the exact diff has been approved and direct ownership confirmed, append --direct --approve followed by the preview digest.
 
 Never pass private keys or secret material. Use existing certificate and secret references where safe. If the helper cannot safely show a diff, use the owning secure workflow. Readback verifies submitted configuration, not propagation. A final read reduces concurrent edit risk but cannot make a remote write atomic.
+
+## Add an HTTP hostname
+
+Use an existing domain as the routing template. Specify the expected custom route by name if present. Review the [load balancer](https://docs.cloud.f5.com/docs-v2/api/views-http-loadbalancer) and [route](https://docs.f5.com/api/distributed-cloud/route/) schemas.
+
+```sh
+f5xc_demo add-hostname shop storefront --source www.example.org --hostname store.example.org --route storefront-route --impact 'Serve the storefront on store.example.org'
+```
+
+- Use lower-case ASCII DNS names without wildcards, trailing dots or ports. Confirm public DNS ownership, domain uniqueness, TLS coverage and origin behavior separately. The helper does not provision certificates or DNS records.
+- Supported shapes are a load balancer without routes or one enabled same-namespace custom route with one route entry. Host-independent matches need no edit. Each Host or :authority alternative must use an exact value or a fully anchored literal with escaped dots. The helper copies the source match for each supported variant (bare or :443), changing only the host predicate to exact. Equivalent existing exact alternatives are skipped. Mixed host-independent and host-specific matches, conflicting alternatives, recognized sensitive values and masks stop the workflow. Use the owning workflow if replacement forms are incomplete.
+- Check every consumer of a shared route and confirm ownership before approving. The preview summarizes predicates without exposing unrelated values. For a route change the helper reports counts by kind and whether the selected load balancer appears directly. Empty or indirect references do not establish exclusive use. The digest covers both replacement forms and the sorted consumer references, which are rechecked before the route write. After approval, repeat the same command with `--direct --approve DIGEST`.
+- Writes are sequential. The helper verifies the route before adding the domain and checks both forms afterward. On failure inspect both resources. If only the route succeeded, obtain a fresh preview and approval for the remaining change. To roll back, restore the previous load balancer and then the prior route through the owning workflow with separate review and approval.
