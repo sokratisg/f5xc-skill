@@ -113,7 +113,7 @@ disable_bot_defense disable_bot_protection disable_rate_limit l7_ddos_protection
 downstream_tls_certificate_expiration_timestamps auto_cert server_name http_redirect advertise_on_public
 default_sensitive_data_policy trusted_clients blocked_clients api_rate_limit_legacy enable_ip_reputation
 enable_api_discovery cors_policy csrf_policy data_guard_rules origin_server_subset_rule_list protected_cookies
-jwt_validation waf_exclusion_rules policy policies
+jwt_validation waf_exclusion_rules policy policies enable_http10 no_request_limit_per_connection route_state_enabled
 """.split()}
 _AUDIT_TOKEN = re.compile(
     r'''(?P<key>"[\w-]+"|'[\w-]+'|[A-Za-z_][\w-]*)\s*:|"(?:\\.|[^"\\])*"|'[^']*'|[\[\]{},]|[^\s\[\]{},]+'''
