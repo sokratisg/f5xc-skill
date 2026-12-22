@@ -263,6 +263,7 @@ class AddHostname(unittest.TestCase):
         extra["headers"][0]["exact"] = "changed"
         with self.assertRaises(ValueError):
             self.invoke(*flags)
+        self.assertIn("Declared additions reproduced from current configuration: False", self.output.getvalue())
         extra["headers"][0]["exact"] = "hidden"
         self.forms[self.lb]["metadata"]["annotations"]["note"] = "changed"
         with self.assertRaises(ValueError):
@@ -291,3 +292,22 @@ class AddHostname(unittest.TestCase):
             with self.subTest(flags=flags), self.assertRaises((ValueError, SystemExit)):
                 self.invoke(*flags)
         self.assertFalse(self.reads or self.writes)
+
+    def test_audit_only_after_failed_verification_never_authorizes(self):
+        stamp = ("--audit-at", "2024-01-01T00:00:00Z")
+        digest = self.invoke()
+        self.invoke("--direct", "--approve", digest)
+        self.writes.clear()
+        flags = ("--verify", digest, "--added-matches", "1")
+        with patch.object(xc.monitor, "hostname_audit", return_value={"added_lines": 1}) as audit:
+            for bad in (stamp, (*flags, "--audit-at", "bad"), (*stamp, "--approve", digest, "--direct")):
+                with self.assertRaises(ValueError):
+                    self.invoke(*bad)
+            self.invoke(*flags, *stamp)
+            audit.assert_not_called()
+            self.forms[self.lb]["metadata"]["annotations"]["note"] = "changed"
+            with self.assertRaisesRegex(ValueError, "Readback does not match"):
+                self.invoke(*flags, *stamp)
+            self.assertIn("Declared additions reproduced from current configuration: True", self.output.getvalue())
+            audit.assert_called_once()
+            self.assertFalse(self.writes)
