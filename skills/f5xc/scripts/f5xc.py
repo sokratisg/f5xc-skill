@@ -309,8 +309,14 @@ def add_hostname(request, args, target):
     consumers = route_consumers(request, route) if routes and additions else None
     plan = [target, args.action, source, hostname, before, after, writes, consumers, args.impact]
     if args.verify:
-        require(pretty(current) == pretty(after) and secrets.compare_digest(args.verify, plan_digest(plan)),
-                "Readback does not match the approved plan. Inspect current state.")
+        reproduced = pretty(current) == pretty(after)
+        if not reproduced or not secrets.compare_digest(args.verify, plan_digest(plan)):
+            print("Declared additions reproduced from current configuration:", reproduced, file=sys.stderr)
+            if args.audit_at:
+                print("Readback mismatch. Checking the load balancer update only.", file=sys.stderr)
+                summary = monitor.hostname_audit(request, ns, args.name, hostname, args.audit_at)
+                print("Audit diff evidence only:", json.dumps(summary, sort_keys=True))
+            raise ValueError("Readback does not match the approved plan. Inspect current state.")
         print("Verified complete hostname plan by readback.")
         return
 
@@ -453,6 +459,7 @@ def main():
             p.add_argument("--route", help="Expected custom route in the same namespace")
             p.add_argument("--source", required=True)
             p.add_argument("--hostname", required=True)
+            p.add_argument("--audit-at", action="append", metavar="UTC", help="Inspect one failed verification's load balancer update")
             p.add_argument("--verify", action="append", metavar="DIGEST", help="Read back an approved hostname change without writing")
             p.add_argument("--added-matches", action="append", choices=("0", "1", "2"), help="Route matches appended in the preview")
         else:
@@ -469,12 +476,16 @@ def main():
             p.add_argument("--approve")
             p.add_argument("--direct", action="store_true", help="Confirmed outside IaC management")
     a = parser.parse_args()
-    if a.action == "add-hostname" and (a.verify is not None or a.added_matches is not None):
+    if a.action == "add-hostname" and (a.verify or a.added_matches or a.audit_at):
         require(len(a.verify or []) == len(a.added_matches or []) == 1
                 and re.fullmatch("[0-9a-f]{64}", a.verify[0]) and a.approve is None and not a.direct,
                 "Use --verify DIGEST and --added-matches once each without write flags.")
         a.verify, a.added_matches = a.verify[0], int(a.added_matches[0])
         require(a.route or not a.added_matches, "Nonzero --added-matches requires --route.")
+        if a.audit_at:
+            require(len(a.audit_at) == 1, "Supply one UTC update timestamp.")
+            monitor.audit_scope(a.namespace, a.name)
+            a.audit_at = monitor.audit_time(a.audit_at[0])
     alias, host, limits = profile(a.profile)
     print(f"Tenant {alias} ({host})", file=sys.stderr)
     if a.action == "enroll":
