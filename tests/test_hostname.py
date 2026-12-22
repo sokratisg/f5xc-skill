@@ -244,3 +244,50 @@ class AddHostname(unittest.TestCase):
                 self.assertIn("generated virtual host present: False", self.output.getvalue())
                 self.assertIn("shared route", self.output.getvalue())
                 self.assertNotIn("hidden", self.output.getvalue())
+
+    def test_verify_released_digest_and_reject_drift_without_writes(self):
+        # Original preview digest for this fixture before read-only verification was added.
+        digest = "08f1add9b9ce58a642ef90769c59e37d3f8143e3f18e567e7d277b5ce1d0fdfe"
+        self.assertEqual(self.invoke(), digest)
+        flags = ("--verify", digest, "--added-matches", "1")
+        extra = deepcopy(self.matches[0])
+        extra["headers"][1]["exact"] = "new.example.org"
+        self.matches.append(extra)
+        with self.assertRaises(ValueError):
+            self.invoke(*flags)
+        self.lb_spec["domains"].append("new.example.org")
+        self.invoke(*flags)
+        self.assertIn("Verified complete hostname plan", self.output.getvalue())
+        with self.assertRaises(ValueError):
+            self.invoke(*flags[:-1], "0")
+        extra["headers"][0]["exact"] = "changed"
+        with self.assertRaises(ValueError):
+            self.invoke(*flags)
+        extra["headers"][0]["exact"] = "hidden"
+        self.forms[self.lb]["metadata"]["annotations"]["note"] = "changed"
+        with self.assertRaises(ValueError):
+            self.invoke(*flags)
+        self.assertFalse(self.writes)
+
+    def test_verify_preserves_zero_and_two_match_counts(self):
+        paired = deepcopy(self.matches[0])
+        paired["headers"][1]["exact"] += ":443"
+        self.matches.append(paired)
+        digest = self.invoke()
+        self.invoke("--direct", "--approve", digest)
+        self.writes.clear()
+        self.invoke("--verify", digest, "--added-matches", "2")
+        self.forms[self.lb]["spec"]["domains"].pop()
+        digest = self.invoke()
+        self.forms[self.lb]["spec"]["domains"].append("new.example.org")
+        self.invoke("--verify", digest, "--added-matches", "0")
+        self.assertFalse(self.writes)
+
+    def test_verify_rejects_malformed_or_write_flags_before_reads(self):
+        verify = ("--verify", "a" * 64, "--added-matches", "1")
+        for flags in (verify[:2], verify[2:], (*verify, *verify[:2]), (*verify, *verify[2:]),
+                      (*verify, "--direct"), (*verify, "--approve", "a" * 64),
+                      ("--verify", "bad", *verify[2:]), (*verify[:-1], "3")):
+            with self.subTest(flags=flags), self.assertRaises((ValueError, SystemExit)):
+                self.invoke(*flags)
+        self.assertFalse(self.reads or self.writes)

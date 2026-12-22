@@ -155,8 +155,12 @@ def replacement(request, url, namespace, name, tenant=None):
     return form
 
 
+def plan_digest(plan):
+    return hashlib.sha256(pretty(plan).encode()).hexdigest()
+
+
 def approved(args, plan):
-    digest = hashlib.sha256(pretty(plan).encode()).hexdigest()
+    digest = plan_digest(plan)
     if not args.approve:
         print("Preview only. Approval digest:", digest)
         return False
@@ -269,6 +273,11 @@ def add_hostname(request, args, target):
     before = {lb: replacement(request, lb, ns, args.name)}
     spec = before[lb]["spec"]
     domains = spec["domains"]
+    if args.verify:
+        # Undo only the declared suffixes in memory, then reproduce the original plan.
+        current = deepcopy(before)
+        require(domains[-1:] == [hostname], "Expected appended domain missing.")
+        domains.pop()
     require(isinstance(domains, list) and domains.count(source) == 1 and len(domains) < 32,
             "Expected one source domain and space for another domain.")
     require(all("*" not in name and name.lower().rstrip(".") != hostname for name in domains),
@@ -283,6 +292,12 @@ def add_hostname(request, args, target):
         require(ref["namespace"] == ns and ref["name"] == args.route, "Unexpected custom route reference.")
         route = path("route", ns, args.route)
         before[route] = replacement(request, route, ns, ref["name"], ref.get("tenant"))
+        if args.verify:
+            current[route] = deepcopy(before[route])
+            if args.added_matches:
+                matches = before[route]["spec"]["routes"][0]["match"]
+                require(len(matches) >= args.added_matches, "Expected appended matches missing.")
+                del matches[-args.added_matches:]
     after = deepcopy(before)
     after[lb]["spec"]["domains"].append(hostname)
     if routes:
@@ -291,10 +306,16 @@ def add_hostname(request, args, target):
             writes.append(route)
     writes.append(lb)
     require(all(safe_replacement(after[url]) for url in writes), "Sensitive or masked replacement. Use the owning workflow.")
+    consumers = route_consumers(request, route) if routes and additions else None
+    plan = [target, args.action, source, hostname, before, after, writes, consumers, args.impact]
+    if args.verify:
+        require(pretty(current) == pretty(after) and secrets.compare_digest(args.verify, plan_digest(plan)),
+                "Readback does not match the approved plan. Inspect current state.")
+        print("Verified complete hostname plan by readback.")
+        return
+
     print("Source:", source, "impact:", json.dumps(args.impact))
-    consumers = None
     if routes and additions:
-        consumers = route_consumers(request, route)
         known = ("http_loadbalancer", "virtual_host", "route")
         counts = Counter(r["kind"] if r.get("kind") in known else "other" for r in consumers)
 
@@ -322,7 +343,7 @@ def add_hostname(request, args, target):
         print("Unchanged route:", route)
     print("PUT", lb, "append domain", hostname)
     print("Rollback after review: restore prior configuration through the owning workflow.")
-    if not approved(args, [target, args.action, source, hostname, before, after, writes, consumers, args.impact]):
+    if not approved(args, plan):
         return
 
     def check():
@@ -432,6 +453,8 @@ def main():
             p.add_argument("--route", help="Expected custom route in the same namespace")
             p.add_argument("--source", required=True)
             p.add_argument("--hostname", required=True)
+            p.add_argument("--verify", action="append", metavar="DIGEST", help="Read back an approved hostname change without writing")
+            p.add_argument("--added-matches", action="append", choices=("0", "1", "2"), help="Route matches appended in the preview")
         else:
             p.add_argument("resource", choices=sorted(RESOURCES))
             if action != "list":
@@ -446,6 +469,12 @@ def main():
             p.add_argument("--approve")
             p.add_argument("--direct", action="store_true", help="Confirmed outside IaC management")
     a = parser.parse_args()
+    if a.action == "add-hostname" and (a.verify is not None or a.added_matches is not None):
+        require(len(a.verify or []) == len(a.added_matches or []) == 1
+                and re.fullmatch("[0-9a-f]{64}", a.verify[0]) and a.approve is None and not a.direct,
+                "Use --verify DIGEST and --added-matches once each without write flags.")
+        a.verify, a.added_matches = a.verify[0], int(a.added_matches[0])
+        require(a.route or not a.added_matches, "Nonzero --added-matches requires --route.")
     alias, host, limits = profile(a.profile)
     print(f"Tenant {alias} ({host})", file=sys.stderr)
     if a.action == "enroll":
