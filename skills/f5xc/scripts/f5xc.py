@@ -4,6 +4,8 @@
 # ///
 """F5 Distributed Cloud operations. Run through uv with --no-config."""
 import argparse
+from collections import Counter
+from copy import deepcopy
 import difflib
 import getpass
 import hashlib
@@ -139,6 +141,204 @@ def merge(current, patch):
     return patch
 
 
+def replacement(request, url, namespace, name, tenant=None):
+    response = request("GET", url + "?response_format=GET_RSP_FORMAT_FOR_REPLACE")
+    form = response["replace_form"]
+    require(form and form["metadata"]["name"] == name and
+            form["metadata"]["namespace"] == namespace, "Unexpected replacement identity.")
+    if tenant:
+        owner = ((response.get("system_metadata") or {}).get("tenant") or
+                 (response.get("metadata") or {}).get("tenant") or form["metadata"].get("tenant"))
+        if not owner:
+            owner = request("GET", url)["system_metadata"]["tenant"]
+        require(owner == tenant, "Unexpected custom route tenant.")
+    return form
+
+
+def approved(args, plan):
+    digest = hashlib.sha256(pretty(plan).encode()).hexdigest()
+    if not args.approve:
+        print("Preview only. Approval digest:", digest)
+        return False
+    require(args.direct and secrets.compare_digest(args.approve, digest), "Missing ownership confirmation or stale approval.")
+    return True
+
+
+def safe_replacement(value):
+    # Header settings can be replayed privately, but nested secrets and masks cannot.
+    if isinstance(value, dict):
+        if value.keys() & {"value", "exact", "regex", "presence"} and PRIVATE.search(value.get("name", "")):
+            return False
+        for key, child in value.items():
+            if child and key != "annotations" and PRIVATE.search(key.replace("header", "")):
+                return False
+            if key in ("request_headers_to_add", "response_headers_to_add") and child:
+                if any(not entry.get("value") for entry in child):
+                    return False
+            if not safe_replacement(child):
+                return False
+        return True
+    if isinstance(value, list):
+        return all(map(safe_replacement, value))
+    if isinstance(value, str):
+        return redact(value) == value and not re.search(r"redacted|masked|\*{3,}|^x{4,}$|[<\[]hidden[>\]]", value, re.I)
+    return True
+
+
+def fqdn(name):
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    require(len(name) <= 253 and re.fullmatch(rf"(?:{label}\.)+[a-z]{{2,63}}", name),
+            "Use an exact lower-case DNS hostname.")
+
+
+def append_matches(spec, source, hostname):
+    routes = spec["routes"]
+    require(len(routes) == 1, "Expected one custom route entry.")
+    matches = routes[0].get("match", [])
+    templates, targets = {}, {}
+    host_count = 0
+    for i, match in enumerate(matches):
+        headers = match.get("headers", [])
+        hosts = [h for h in headers if h["name"].lower() in ("host", ":authority")]
+        if not hosts:
+            continue
+        require(len(hosts) == 1, "Multiple host predicates.")
+        host_count += 1
+        host = hosts[0]
+        require(host.get("invert_match", False) is False and
+                set(host) - {"name", "invert_match"} in ({"exact"}, {"regex"}), "Unsupported host predicate.")
+        if "regex" in host:
+            literal = host["regex"][1:-1].replace(r"\.", ".")
+            require(host["regex"] == "^" + literal.replace(".", r"\.") + "$", "Expected an anchored literal host.")
+        else:
+            literal = host["exact"]
+        name = literal.removesuffix(":443")
+        fqdn(name)
+        if name not in (source, hostname):
+            continue
+        suffix = literal[len(name):]
+        if name == source:
+            require(suffix not in templates, "Ambiguous source alternatives.")
+            templates[suffix] = (i, headers.index(host))
+        else:
+            require(suffix not in targets, "Ambiguous target alternatives.")
+            targets[suffix] = match
+    if not host_count:
+        return []
+    require(host_count == len(matches) and templates, "Missing or ambiguous source host.")
+    require(targets.keys() <= templates.keys(), "Conflicting target port.")
+    additions = []
+    for suffix, (i, j) in templates.items():
+        extra = deepcopy(matches[i])
+        header = extra["headers"][j]
+        header.pop("regex", None)
+        header["exact"] = hostname + suffix
+        require(len(header["exact"]) <= 256, "Host match too long.")
+        if suffix in targets:
+            require(targets[suffix] == extra, "Conflicting target match.")
+            continue
+        require(len(matches) < 16, "Route match limit reached.")
+        matches.append(extra)
+        additions.append((i, j, suffix))
+    return additions
+
+
+def match_summary(match, index):
+    headers = match["headers"]
+    host = headers[index]
+    kind = "exact" if "exact" in host else "anchored literal"
+    method = match.get("http_method")
+    if method not in ("ANY", "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH", "COPY"):
+        method = "unspecified"
+    style = next((key for key in ("path", "prefix", "regex") if key in match.get("path", {})), "unspecified")
+    return (f"{host['name'].lower()} {kind}, method {method}, path type {style}, "
+            f"{len(headers) - 1} other headers, {len(match.get('query_params', []))} query predicates")
+
+
+def route_consumers(request, route):
+    refs = request("GET", route + "?response_format=GET_RSP_FORMAT_REFERRING_OBJECTS").get("referring_objects")
+    require(isinstance(refs, list) and all(isinstance(r, dict) for r in refs), "Missing route consumer list.")
+    return sorted(refs, key=pretty)
+
+
+def add_hostname(request, args, target):
+    source, hostname, ns = args.source, args.hostname, args.namespace
+    fqdn(source)
+    fqdn(hostname)
+    lb = path("http-load-balancer", ns, args.name)
+    before = {lb: replacement(request, lb, ns, args.name)}
+    spec = before[lb]["spec"]
+    domains = spec["domains"]
+    require(isinstance(domains, list) and domains.count(source) == 1 and len(domains) < 32,
+            "Expected one source domain and space for another domain.")
+    require(all("*" not in name and name.lower().rstrip(".") != hostname for name in domains),
+            "Wildcard or existing target domain.")
+    routes = spec.get("routes", [])
+    writes = []
+    require(bool(routes) == bool(args.route), "Specify --route for an existing custom route only.")
+    if routes:
+        require(len(routes) == 1 and "custom_route_object" in routes[0] and "route_state_disabled" not in routes[0],
+                "Expected one enabled custom route reference.")
+        ref = routes[0]["custom_route_object"]["route_ref"]
+        require(ref["namespace"] == ns and ref["name"] == args.route, "Unexpected custom route reference.")
+        route = path("route", ns, args.route)
+        before[route] = replacement(request, route, ns, ref["name"], ref.get("tenant"))
+    after = deepcopy(before)
+    after[lb]["spec"]["domains"].append(hostname)
+    if routes:
+        additions = append_matches(after[route]["spec"], source, hostname)
+        if additions:
+            writes.append(route)
+    writes.append(lb)
+    require(all(safe_replacement(after[url]) for url in writes), "Sensitive or masked replacement. Use the owning workflow.")
+    print("Source:", source, "impact:", json.dumps(args.impact))
+    consumers = None
+    if routes and additions:
+        consumers = route_consumers(request, route)
+        known = ("http_loadbalancer", "virtual_host", "route")
+        counts = Counter(r["kind"] if r.get("kind") in known else "other" for r in consumers)
+        selected = any(r.get("kind") == "http_loadbalancer" and r.get("namespace") == ns
+                       and r.get("name") == args.name and r.get("tenant") == ref.get("tenant") for r in consumers)
+        print("Route consumers:", json.dumps(counts, sort_keys=True), "selected load balancer present:", selected)
+        if not consumers:
+            print("No consumers reported. Ownership remains unverified.")
+        elif not selected:
+            print("Selected load balancer not directly listed. Check indirect references.")
+        if len(consumers) > 1:
+            print("Potentially shared route.")
+        print("Verify ownership and impact for all consumers before approval.")
+        for i, j, suffix in additions:
+            match = before[route]["spec"]["routes"][0]["match"][i]
+            print("PUT", route, f"append copy of routes[0].match[{i}] ({match_summary(match, j)})",
+                  f"with headers[{j}] exact host", hostname + suffix)
+    elif routes:
+        print("Unchanged route:", route)
+    print("PUT", lb, "append domain", hostname)
+    print("Rollback after review: restore prior configuration through the owning workflow.")
+    if not approved(args, [target, args.action, source, hostname, before, after, writes, consumers, args.impact]):
+        return
+
+    def check():
+        if routes:
+            require(replacement(request, route, ns, ref["name"], ref.get("tenant")) == before[route],
+                    "Unexpected route state. Inspect before retrying.")
+        require(replacement(request, lb, ns, args.name) == before[lb],
+                "Unexpected load balancer state. Inspect before retrying.")
+
+    check()
+    if consumers is not None:
+        require(route_consumers(request, route) == consumers, "Route consumers changed. Preview again.")
+    try:
+        for url in writes:
+            request("PUT", url, after[url])
+            before[url] = after[url]
+            check()
+            print("Verified PUT", url)
+    except Exception:
+        print("Write may be partial. Inspect both resources before retrying.", file=sys.stderr)
+        raise
+
+
 def change(request, args, target, url, collection):
     rr = args.resource == "rrset"
 
@@ -146,11 +346,7 @@ def change(request, args, target, url, collection):
         try:
             if rr:
                 return request("GET", url)
-            response = request("GET", url + "?response_format=GET_RSP_FORMAT_FOR_REPLACE")
-            form = response["replace_form"]
-            require(form and form["metadata"]["name"] == args.name and
-                    form["metadata"]["namespace"] == args.namespace, "Unexpected replacement identity.")
-            return form
+            return replacement(request, url, args.namespace, args.name)
         except Status as error:
             if error.args != (404,):
                 raise
@@ -192,14 +388,11 @@ def change(request, args, target, url, collection):
         meta = before["metadata"]
         body["metadata"].update({k: meta[k] for k in ("description", "labels", "annotations", "disable") if k in meta})
     endpoint = collection if creating else url
-    digest = hashlib.sha256(pretty([target, method, endpoint, url, before, body, args.impact]).encode()).hexdigest()
     print(method, endpoint, "target:", url, "impact:", json.dumps(args.impact))
     print("\n".join(difflib.unified_diff(pretty(old).splitlines(), pretty(new).splitlines(), "before", "after", lineterm="")))
     print("Rollback after review:", {"POST": "delete the created object", "PUT": "restore the previous configuration", "DELETE": "recreate from the prior configuration"}[method])
-    if not args.approve:
-        print("Preview only. Approval digest:", digest)
+    if not approved(args, [target, method, endpoint, url, before, body, args.impact]):
         return
-    require(args.direct and secrets.compare_digest(args.approve, digest), "Missing ownership confirmation or stale approval.")
     require(read() == before, "State changed. Preview again.")
     try:
         request(method, endpoint, body)
@@ -220,23 +413,30 @@ def main():
     parser.add_argument("--profile")
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("enroll")
-    for action in ("list", "get", "create", "update", "delete", "logs", "events", "metrics"):
+    for action in ("list", "get", "create", "update", "delete", "logs", "events", "metrics", "add-hostname"):
         p = commands.add_parser(action)
         p.add_argument("namespace")
         if action in ("logs", "events", "metrics"):
             p.add_argument("lb")
             p.add_argument("--minutes", type=int, default=15)
             continue
-        p.add_argument("resource", choices=sorted(RESOURCES))
-        if action != "list":
-            p.add_argument("name")
-        for flag in ("zone", "group", "rtype"):
-            p.add_argument("--" + flag)
+        if action == "add-hostname":
+            p.add_argument("name", metavar="LOAD_BALANCER")
+            p.add_argument("--route", help="Expected custom route in the same namespace")
+            p.add_argument("--source", required=True)
+            p.add_argument("--hostname", required=True)
+        else:
+            p.add_argument("resource", choices=sorted(RESOURCES))
+            if action != "list":
+                p.add_argument("name")
+            for flag in ("zone", "group", "rtype"):
+                p.add_argument("--" + flag)
         if action in ("create", "update", "delete"):
             p.add_argument("--file")
+            p.add_argument("--replace-values", action="store_true", help="Allow removing DNS record values")
+        if action in ("create", "update", "delete", "add-hostname"):
             p.add_argument("--impact", required=True)
             p.add_argument("--approve")
-            p.add_argument("--replace-values", action="store_true", help="Allow removing DNS record values")
             p.add_argument("--direct", action="store_true", help="Confirmed outside IaC management")
     a = parser.parse_args()
     alias, host, limits = profile(a.profile)
@@ -250,6 +450,8 @@ def main():
         require(a.action == "get" and a.name in limits, "Restricted profile cannot enumerate namespaces.")
     token = credential(alias, host)
     request = client(host, token)
+    if a.action == "add-hostname":
+        return add_hostname(request, a, [alias, host])
     if hasattr(a, "lb"):
         data = monitor.query(request, a.action, a.namespace, a.lb, a.minutes)
     else:

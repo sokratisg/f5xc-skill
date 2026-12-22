@@ -24,8 +24,8 @@ Read [setup and command examples](references/usage.md) for enrollment, operation
 
 ## Change control
 
-1. Confirm ownership. For Terraform-managed objects propose a repository change. If ownership is unclear, stop before writes.
-2. Check the [F5 API schema](https://docs.f5.com/api/) for the specific resource. Prepare a minimal local JSON fragment with no secrets. Run create, update or delete without --approve. Check every list replacement and removed field.
+1. Confirm ownership. For a new HTTP load balancer hostname, use [add-hostname](references/usage.md#add-an-http-hostname) and confirm ownership and scope for every consumer of a shared route. For Terraform-managed objects propose a repository change. If ownership is unclear, stop before writes.
+2. Check the [F5 API schema](https://docs.f5.com/api/) for the specific resource. Preview without --approve. For create or update prepare a minimal local JSON fragment with no secrets. Check every list replacement and removed field.
 3. Show tenant, host, namespace, resource, exact diff, affected services, risk and concrete rollback steps. Ensure the prior configuration can be restored. Ask for explicit approval of that exact change. A digest only detects drift and cannot authorize a change.
 4. Only after approval repeat the identical command with --direct --approve DIGEST. Never approve on the user's behalf. If state changed, obtain a fresh preview and approval.
 5. Check the readback and relevant application or DNS behavior. On errors or timeouts inspect current state before any retry. Report uncertainty. Rollbacks require their own preview and approval.
