@@ -54,6 +54,7 @@ class MonitoringTest(unittest.TestCase):
             request = Mock(return_value={"logs": [json.dumps(row | {key: diff})], "total_hits": "1"})
             result = hostname_audit(request, "demo", "web", "new.example.org", audit_time(stamp))
             self.assertEqual(result, {"added_lines": 2, "removed_lines": 1, "only_standalone_hostname_added": True,
+                                      "structure": ["@@ 1", "- value#1", "+ value#1 ,", "+ target"],
                                       "expected_hostname_on_added_line": True})
             request.assert_called_once_with("POST", "/api/data/namespaces/demo/audit_logs", {
                 "query": '{req_path="/public/namespaces/demo/http_loadbalancers/web",method="PUT"}',
@@ -89,3 +90,31 @@ class MonitoringTest(unittest.TestCase):
             summary = hostname_audit(request, *args)
             self.assertEqual(summary["only_standalone_hostname_added"], standalone)
             self.assertNotIn("private", str(summary))
+
+    def test_audit_structure_has_only_known_fields_and_local_value_labels(self):
+        stamp = "2024-01-01T00:00:00Z"
+        diff = """@@ -1,3 +1,3 @@ private
+ system_metadata:
+-  modificationTimestamp: 2024-01-01T00:00:00Z
++  modification_timestamp: 2024-01-01T00:00:01Z
+   uid: 00000000-0000-0000-0000-000000000000
+@@ -5,1 +5,2 @@
+-{"domains":["old.example.org"],"private":"sensitive"}
++{"domains":["new.example.org","old.example.org"],"Authorization":"sensitive"}
++  - old.example.org"""
+        row = dict(namespace="demo", req_path="/public/namespaces/demo/http_loadbalancers/web",
+                   method="PUT", rsp_code=200, time=stamp, oper_diff=diff)
+        request = Mock(return_value={"logs": [json.dumps(row)], "total_hits": "1"})
+        result = hostname_audit(request, "demo", "web", "new.example.org", audit_time(stamp), ["old.example.org"])
+        self.assertEqual(result["structure"], [
+            "@@ 1", "  system_metadata:", "- modification_timestamp: timestamp#1",
+            "+ modification_timestamp: timestamp#2", "  uid: uuid#3", "@@ 2",
+            "- { domains: [ prior_domain#4 ] , field: value#5 }",
+            "+ { domains: [ target , prior_domain#4 ] , field: value#5 }", "+ - prior_domain#6"])
+        self.assertFalse(result["only_standalone_hostname_added"])
+        self.assertTrue(result["expected_hostname_on_added_line"])
+        row["oper_diff"] = "@@ -1,60 +1,61 @@\n" + " private\n" * 60 + "+  autoCert: private"
+        request.return_value = {"logs": [json.dumps(row)], "total_hits": "1"}
+        result = hostname_audit(request, "demo", "web", "new.example.org", audit_time(stamp))
+        self.assertEqual(len(result["structure"]), 46)
+        self.assertEqual(result["structure"][-2:], ["+ auto_cert: value#1", "..."])

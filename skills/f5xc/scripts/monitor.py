@@ -100,7 +100,75 @@ def audit_time(stamp):
     raise ValueError("Use a UTC update time YYYY-MM-DDTHH:MM:SSZ.")
 
 
-def hostname_audit(request, namespace, lb, hostname, when):
+_AUDIT_FIELDS = {key.replace("_", ""): key for key in """
+metadata system_metadata spec gc_spec status state name namespace uid uuid tenant kind labels annotations
+description disable version resource_version object_index generation creation_timestamp modification_timestamp
+deletion_timestamp creator_id creator_class owner_view view_internal timestamp last_updated last_update_time
+domain domains host_name dns_info dns_records dns_zones ip_address ipv6_address internet_vip_info vip
+site_name site_network_type advertise_on_public_default_vip https_auto_cert auto_cert_info cert_state
+auto_cert_expiry auto_cert_issuer auto_cert_state auto_cert_subject certificates tls_config http https
+port routes route_ref custom_route_object default_route_pools more_option app_firewall disable_waf
+waf_exclusion bot_defense bot_protection api_protection_rules active_service_policies rate_limit
+disable_bot_defense disable_bot_protection disable_rate_limit l7_ddos_protection ddos_mitigation_rules
+downstream_tls_certificate_expiration_timestamps auto_cert server_name http_redirect advertise_on_public
+default_sensitive_data_policy trusted_clients blocked_clients api_rate_limit_legacy enable_ip_reputation
+enable_api_discovery cors_policy csrf_policy data_guard_rules origin_server_subset_rule_list protected_cookies
+jwt_validation waf_exclusion_rules policy policies
+""".split()}
+_AUDIT_TOKEN = re.compile(
+    r'''(?P<key>"[\w-]+"|'[\w-]+'|[A-Za-z_][\w-]*)\s*:|"(?:\\.|[^"\\])*"|'[^']*'|[\[\]{},]|[^\s\[\]{},]+'''
+)
+
+
+def _audit_structure(lines, hostname, domains):
+    labels, result = {}, []
+    hunk = 0
+    context = 45 - sum(line.startswith(("@@", "+", "-")) for line in lines)
+    for line in lines:
+        if len(result) == 45:
+            break
+        if line.startswith(" "):
+            if context <= 0:
+                continue
+            context -= 1
+        if line.startswith("@@"):
+            hunk += 1
+            result.append(f"@@ {hunk}")
+            continue
+        if not line or line[0] not in "+- ":
+            continue
+        parts = []
+        for match in _AUDIT_TOKEN.finditer(line[1:16385]):
+            if len(parts) == 32:
+                parts.append("...")
+                break
+            key, raw = match["key"], match[0]
+            value = raw.strip("\"'")
+            if key:
+                field = key.strip("\"'").replace("_", "").lower()
+                parts.append(_AUDIT_FIELDS.get(field, "field") + ":")
+            elif raw in ("[", "]", "{", "}", ",", "-"):
+                parts.append(raw)
+            elif value == hostname:
+                parts.append("target")
+            else:
+                kind = "value"
+                if value in domains:
+                    kind = "prior_domain"
+                elif re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d.*", value):
+                    kind = "timestamp"
+                elif re.fullmatch(r"[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}", value):
+                    kind = "uuid"
+                parts.append(f"{kind}#{labels.setdefault(raw, len(labels) + 1)}")
+        if len(line) > 16385 and parts[-1:] != ["..."]:
+            parts.append("...")
+        result.append(line[0] + " " + " ".join(parts))
+    if len(lines) > 45:
+        result.append("...")
+    return result
+
+
+def hostname_audit(request, namespace, lb, hostname, when, domains=()):
     audit_scope(namespace, lb)
     path = f"/public/namespaces/{namespace}/http_loadbalancers/{lb}"
     body = {"query": f'{{req_path="{path}",method="PUT"}}',
@@ -138,6 +206,7 @@ def hostname_audit(request, namespace, lb, hostname, when):
         standalone = bool(single or comma) and added[-1] in (json.dumps(hostname), "- " + hostname)
         literal = re.compile(r"(?<![\w.*-])" + re.escape(hostname) + r"(?![\w.-])")
         return {"added_lines": len(added), "removed_lines": len(removed),
+                "structure": _audit_structure(lines, hostname, domains),
                 "only_standalone_hostname_added": standalone,
                 "expected_hostname_on_added_line": any(literal.search(line) for line in added)}
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
