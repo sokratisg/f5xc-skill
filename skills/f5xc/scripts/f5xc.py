@@ -314,7 +314,7 @@ def add_hostname(request, args, target):
             print("Declared additions reproduced from current configuration:", reproduced, file=sys.stderr)
             if args.audit_at:
                 print("Readback mismatch. Checking the load balancer update only.", file=sys.stderr)
-                summary = monitor.hostname_audit(request, ns, args.name, hostname, args.audit_at)
+                summary = monitor.hostname_audit(request, ns, args.name, hostname, args.audit_at, domains)
                 print("Audit diff evidence only:", json.dumps(summary, sort_keys=True))
             raise ValueError("Readback does not match the approved plan. Inspect current state.")
         print("Verified complete hostname plan by readback.")
