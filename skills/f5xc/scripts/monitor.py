@@ -11,7 +11,7 @@ _ENDPOINTS = {
     "metrics": "access_logs/aggregation",
 }
 _NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-_PREFIX = "ves-io-http-loadbalancer-"
+VIRTUAL_HOST_PREFIX = "ves-io-http-loadbalancer-"
 
 
 def _number(value):
@@ -54,10 +54,10 @@ def query(request, kind, namespace, lb, minutes):
     # F5 can aggregate all namespaces for security queries in system.
     if not _NAME.fullmatch(namespace) or namespace == "system":
         raise ValueError("Monitoring requires an application namespace")
-    name = lb.removeprefix(_PREFIX)
+    name = lb.removeprefix(VIRTUAL_HOST_PREFIX)
     if not _NAME.fullmatch(name):
         raise ValueError("Invalid HTTP load balancer name")
-    vh = _PREFIX + name
+    vh = VIRTUAL_HOST_PREFIX + name
     end = int(time.time())
     body = {"query": f'{{vh_name="{vh}"}}', "start_time": str(end - minutes * 60), "end_time": str(end)}
     if kind == "metrics":

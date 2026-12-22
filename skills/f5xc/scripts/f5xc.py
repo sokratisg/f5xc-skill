@@ -297,15 +297,22 @@ def add_hostname(request, args, target):
         consumers = route_consumers(request, route)
         known = ("http_loadbalancer", "virtual_host", "route")
         counts = Counter(r["kind"] if r.get("kind") in known else "other" for r in consumers)
-        selected = any(r.get("kind") == "http_loadbalancer" and r.get("namespace") == ns
-                       and r.get("name") == args.name and r.get("tenant") == ref.get("tenant") for r in consumers)
-        print("Route consumers:", json.dumps(counts, sort_keys=True), "selected load balancer present:", selected)
+
+        def present(kind, name):
+            return bool(ref.get("tenant")) and any(
+                r.get("kind") == kind and r.get("name") == name and r.get("namespace") == ns
+                and r.get("tenant") == ref["tenant"] for r in consumers)
+
+        selected = present("http_loadbalancer", args.name)
+        generated = present("virtual_host", monitor.VIRTUAL_HOST_PREFIX + args.name)
+        print("Route consumers:", json.dumps(counts, sort_keys=True), "selected load balancer present:", selected,
+              "generated virtual host present:", generated)
         if not consumers:
             print("No consumers reported. Ownership remains unverified.")
         elif not selected:
             print("Selected load balancer not directly listed. Check indirect references.")
-        if len(consumers) > 1:
-            print("Potentially shared route.")
+        if len(consumers) > 1 and not (len(consumers) == 2 and selected and generated):
+            print("Potentially shared route. Check unexpected or ambiguous consumers.")
         print("Verify ownership and impact for all consumers before approval.")
         for i, j, suffix in additions:
             match = before[route]["spec"]["routes"][0]["match"][i]

@@ -229,3 +229,18 @@ class AddHostname(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Route consumers changed"):
             self.invoke("--direct", "--approve", digest)
         self.assertFalse(self.writes)
+
+    def test_virtual_host_must_match_selected_load_balancer_and_scope(self):
+        host = self.consumers[0] | {"kind": "virtual_host", "name": "ves-io-http-loadbalancer-web"}
+        self.consumers.append(host)
+        self.invoke()
+        self.assertIn("generated virtual host present: True", self.output.getvalue())
+        self.assertNotIn("shared route", self.output.getvalue())
+        for field in ("name", "tenant", "namespace"):
+            with self.subTest(field=field):
+                self.output = io.StringIO()
+                self.consumers[1] = host | {field: "hidden"}
+                self.invoke()
+                self.assertIn("generated virtual host present: False", self.output.getvalue())
+                self.assertIn("shared route", self.output.getvalue())
+                self.assertNotIn("hidden", self.output.getvalue())
